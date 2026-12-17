@@ -1,0 +1,10 @@
+# Optional config.toml. Keys use lowercase environment names.
+agent_provider = "codex"
+agent_timeout_seconds = 180
+agent_max_concurrent_requests = 3
+agent_max_input_chars = 8000
+session_ttl_seconds = 1800
+session_max_count = 500
+rate_limit_requests = 10
+rate_limit_window_seconds = 60
+default_language = "fa"
