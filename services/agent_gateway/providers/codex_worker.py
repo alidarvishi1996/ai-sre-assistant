@@ -3,26 +3,29 @@
 import asyncio
 import json
 import os
-import re
 import sys
 from pathlib import Path
 
 from codex_cli_bin import bundled_codex_path  # type: ignore[import-untyped]
 from openai_codex import (
-    ApprovalMode,
     AsyncCodex,
+    AsyncThread,
     CodexConfig,
     ImageInput,
-    Sandbox,
     TextInput,
     TurnResult,
 )
-from openai_codex.generated.v2_all import ListMcpServerStatusResponse
+from openai_codex.generated.v2_all import (
+    ListMcpServerStatusResponse,
+    SandboxMode,
+    ThreadStartParams,
+)
 
 from services.shared.images import decode_image, encode_image
 
 from ..core.models import AgentResult, ToolCall
-from .isolation import restricted_command
+from .approval import ApprovalHandler, prompt_flags
+from .inventory import DiscoveryError, Inventory, classify, report
 
 
 def output_image(turn: TurnResult) -> str | None:
@@ -70,99 +73,96 @@ def collect(turn: TurnResult) -> AgentResult:
     )
 
 
-async def discover(
-    client: AsyncCodex, thread_id: str, servers: dict[str, dict[str, list[str]]]
-) -> dict[str, set[str]]:
-    """Read the native thread inventory before sending any user content."""
-    allowed: dict[str, set[str]] = {name: set() for name in servers}
+async def discover(client: AsyncCodex, thread_id: str) -> Inventory:
+    """Report the SDK inventory without using it as an authorization list."""
+    inventory: Inventory = {}
     seen_cursors: set[str] = set()
     cursor = None
     while True:
-        # The pinned SDK exposes this app-server method via its typed RPC client.
         page = await client._client.request(
             "mcpServerStatus/list",
             {"threadId": thread_id, "cursor": cursor},
             response_model=ListMcpServerStatusResponse,
         )
         for server in page.data:
-            if server.name not in allowed or server.tools_error:
+            if server.tools_error:
+                inventory[server.name] = classify(server.tools_error)
                 continue
-            rules = servers[server.name]
-            for tool in server.tools.values():
-                if "enabled_tools" in rules and tool.name not in rules["enabled_tools"]:
-                    continue
-                if tool.name in rules.get("disabled_tools", []):
-                    continue
-                hints = tool.annotations
-                if (
-                    isinstance(hints, dict)
-                    and hints.get("readOnlyHint") is True
-                    and hints.get("destructiveHint", False) is False
-                    and re.fullmatch(r"[a-zA-Z0-9_.-]{1,128}", tool.name)
-                ):
-                    allowed[server.name].add(tool.name)
+            tools = inventory.setdefault(server.name, set())
+            if isinstance(tools, set):
+                tools.update(tool.name for tool in server.tools.values())
         cursor = page.next_cursor
         if not cursor:
-            return allowed
+            return inventory
         if cursor in seen_cursors:
             raise RuntimeError("Repeated MCP inventory cursor")
         seen_cursors.add(cursor)
 
 
-def tool_flags(allowed: dict[str, set[str]]) -> list[str]:
-    return [
-        f"mcp_servers.{name}.enabled_tools={json.dumps(sorted(tools))}"
-        if tools
-        else f"mcp_servers.{name}.enabled=false"
-        for name, tools in allowed.items()
-    ]
+# These flags apply to built-in host capabilities, independent of MCP.
+HOST_FLAGS = (
+    'web_search="disabled"',
+    'history.persistence="none"',
+    "project_doc_max_bytes=0",
+    "features.shell_tool=false",
+    "features.unified_exec=false",
+    "features.hooks=false",
+    "features.code_mode=false",
+    "features.multi_agent=false",
+    "features.multi_agent_v2=false",
+)
 
 
 async def run(
     cwd: str,
-    overrides: list[str],
-    servers: dict[str, dict[str, list[str]]],
     instructions: str,
     prompt: str,
     image_url: str | None = None,
     return_image: bool = False,
+    interactive: bool = False,
 ) -> AgentResult:
-    home = Path(os.environ["CODEX_HOME"])
-    scratch = Path(cwd) / "runtime"
-    scratch.mkdir(mode=0o700)
     workspace = Path(cwd) / "workspace"
     workspace.mkdir(mode=0o700)
-    args = restricted_command(bundled_codex_path(), home, Path(cwd))
-    for filename in ("auth.json", "config.toml"):
-        (Path(cwd) / filename).rename(scratch / filename)
-
-    def config(flags: list[str]) -> CodexConfig:
-        command = args.copy()
-        for setting in flags:
-            command.extend(["--config", setting])
-        command.extend(["app-server", "--listen", "stdio://"])
-        return CodexConfig(
-            cwd=str(workspace),
-            launch_args_override=tuple(command),
-            env={"CODEX_HOME": str(scratch), "TMPDIR": str(workspace)},
+    command = [str(bundled_codex_path())]
+    flags = list(HOST_FLAGS)
+    if interactive:
+        flags.extend(prompt_flags(Path(os.environ["CODEX_HOME"])))
+    for setting in flags:
+        command.extend(["--config", setting])
+    command.extend(["app-server", "--listen", "stdio://"])
+    config = CodexConfig(cwd=str(workspace), launch_args_override=tuple(command))
+    async with AsyncCodex(config) as client:
+        if interactive:
+            sync = client._client._sync
+            sync._approval_handler = ApprovalHandler(sync._approval_handler)
+        # The high-level helper always supplies an approval policy. Omit both
+        # policy fields on the wire so native Codex configuration is authoritative.
+        started = await client._client.thread_start(
+            ThreadStartParams(
+                cwd=str(workspace),
+                ephemeral=True,
+                sandbox=SandboxMode.read_only,
+                developer_instructions=instructions,
+            )
         )
-
-    async def start(client: AsyncCodex):
-        return await client.thread_start(
-            cwd=str(workspace),
-            ephemeral=True,
-            sandbox=Sandbox.read_only,
-            approval_mode=ApprovalMode.deny_all,
-            developer_instructions=instructions,
-        )
-
-    allowed: dict[str, set[str]] = {}
-    if servers:
-        async with AsyncCodex(config(overrides)) as probe:
-            inventory = await start(probe)
-            allowed = await discover(probe, inventory.id, servers)
-    async with AsyncCodex(config(overrides + tool_flags(allowed))) as client:
-        thread = await start(client)
+        thread = AsyncThread(client, started.thread.id)
+        payload = json.loads(prompt)
+        inventory_only = payload["question"] == "/mcps" and not image_url
+        try:
+            inventory = await discover(client, thread.id)
+        except Exception as exc:
+            if inventory_only:
+                raise
+            payload["mcp_inventory"] = {}
+            payload["mcp_discovery_error"] = classify(str(exc)).value
+        else:
+            if inventory_only:
+                return AgentResult(answer=report(inventory, payload["language"]))
+            payload["mcp_inventory"] = {
+                name: {"error": tools.value} if isinstance(tools, DiscoveryError) else sorted(tools)
+                for name, tools in inventory.items()
+            }
+        prompt = json.dumps(payload, ensure_ascii=False)
         handle = await thread.turn(
             [TextInput(prompt), ImageInput(image_url)] if image_url else prompt
         )
@@ -177,12 +177,9 @@ async def run(
             turn.final_response = "🖼️"
         result = collect(turn)
         result.image_base64 = output
-        expected = {f"{name}.{tool}" for name, tools in allowed.items() for tool in tools}
-        if any(call.name not in expected for call in result.calls):
-            raise RuntimeError("Unexpected MCP tool")
         return result
 
 
 if __name__ == "__main__":
-    result = asyncio.run(run(**json.load(sys.stdin)))
+    result = asyncio.run(run(**json.loads(sys.stdin.readline())))
     print(result.model_dump_json())

@@ -1,7 +1,7 @@
 # Telegram bot operator guide
 
-The bot is an independent aiogram 3 process. It receives ordinary message
-updates over long polling and calls the existing gateway over REST. Only
+The bot is an independent aiogram 3 process. It receives messages and button
+callbacks over long polling and calls the existing gateway over REST. Only
 the gateway knows which agent and tools are available. No Telegram user
 account, API ID, API hash, MCP server, webhook or public inbound port is needed.
 
@@ -18,6 +18,8 @@ account, API ID, API hash, MCP server, webhook or public inbound port is needed.
 4. Optionally register these commands with BotFather using `/setcommands`.
 
 ```text
+mcps - Show MCP servers and tool access
+apply - Alias for ask with the same permissions
 ask - Ask the SRE assistant a question
 photo - Request an image result if available
 help - Show usage
@@ -105,6 +107,14 @@ does not clear pending messages or automatically remove an existing webhook.
 ## 5. Exercise the flow
 
 - Send `/start` privately to check delivery without invoking the agent.
+- Ask directly in plain language. The bot shares the configured MCP access
+  across authorized callers. Messages, replies and screenshots can all lead
+  to changes. The legacy `/apply` command works like `/ask`. Neither grants
+  additional access. See [approval configuration](security.md#adding-an-mcp-server).
+- Use `/mcps` or `/mcps@your_bot` without arguments. The command ignores
+  quoted content and attachments. It uses the same user, chat and rate limits
+  as questions. Only run it where everyone may see infrastructure names.
+  See [Kubernetes example](security.md#local-kubernetes-mcp) for one possible setup.
 - Send `/ask What can you help me investigate?` or a plain private message.
 - In a test group use `/ask@your_bot Check service health`, an explicit
   `@your_bot` mention or a reply to the assistant. Unrelated chat is ignored.
@@ -185,3 +195,32 @@ in the question. No history scraping or direct monitoring integration occurs.
   clear gateway memory by restarting the gateway. Content protection cannot
   prevent readers from copying sensitive data.
 - Incident-specific analysis, /investigate and webhooks are future work.
+
+## Kubernetes confirmation
+
+Update both services together. Stop the old bot, start the updated gateway
+with one worker, then start the updated bot. An older gateway ignores the
+approval header and may run a write immediately. No BotFather command or
+webhook registration is needed.
+
+1. Send `/mcps` to check which tools are enabled on the server named
+   `kubernetes`. Discovery cannot grant access to disabled tools.
+2. Ask for the change in Persian or English. There is no required prefix.
+   When Codex requests a supported tool, the waiting message becomes a card.
+   A request to delete a namespace includes a warning about its contents.
+3. Review the operation, kind, name and namespace when supplied. The summary
+   omits manifest details and credentials. A create/update call can replace
+   an existing object. Cancel if the intended scope is unclear.
+4. Only the sender can press the button on the original message. Confirmation
+   resumes that same suspended call. Wait for the final outcome. Each subsequent
+   call requires a new decision. Cancellation does not roll back earlier calls.
+
+The window is at most 60 seconds and counts against both service deadlines.
+A timeout, restart or undeliverable card cannot grant approval. Check state
+before retrying a request with an uncertain result. Pending decisions are
+held in memory. Keep the bot and gateway running while deciding.
+
+The four covered tools are `resources_create_or_update`, `resources_delete`,
+`pods_run` and `pods_delete`. Other server names, tools, direct CLI sessions
+and ordinary API calls retain their configured behavior. A card cannot enable
+a tool missing from your MCP configuration.

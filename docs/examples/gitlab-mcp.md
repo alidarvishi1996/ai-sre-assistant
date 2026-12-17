@@ -82,3 +82,12 @@ sanitized HTTP metadata and authentication state first.
 Avoid pytest options that dump locals, request bodies or raw SDK event streams.
 Do not enable the live switch in pull requests, forks or untrusted environments.
 Keep generated credentials and output out of source control.
+
+## Discovery troubleshooting
+
+An HTTP 429 during OAuth metadata discovery can prevent tool listing even
+when Codex has a saved connection. Pause requests through that profile,
+including repeated inventory checks. Each new gateway turn starts Codex
+and can trigger discovery. After the server's retry window, check `/mcps`
+once. If `list_projects` appears, retry the original request. A rate limit
+alone does not indicate that credentials have expired.

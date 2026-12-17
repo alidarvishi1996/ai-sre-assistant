@@ -18,10 +18,14 @@ def question(message: Message, bot: BotFullInfo) -> str | None:
     own = reply and reply.from_user and reply.from_user.id == bot.id
     if text.startswith("/"):
         match = re.fullmatch(
-            rf"/(ask|photo|start|help)(?:@{name})?(?:\s+(.*))?", text, re.IGNORECASE | re.DOTALL
+            rf"/(ask|photo|start|help|mcps|apply)(?:@{name})?(?:\s+(.*))?",
+            text,
+            re.IGNORECASE | re.DOTALL,
         )
         if not match:
             return None
+        if match[1].lower() == "mcps":
+            return "/mcps" if not match[2] else None
         if match[1].lower() in {"start", "help"}:
             return ""
         text = match[2] or ""

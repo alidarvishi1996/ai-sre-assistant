@@ -9,6 +9,7 @@ dependencies = [
     "pydantic-settings>=2.10",
     "openai-codex==0.178.0",
     "pillow>=12,<14",
+    "pyyaml>=6.0.2,<7",
 ]
 
 [dependency-groups]

@@ -8,8 +8,8 @@ from pydantic import ValidationError
 from services.agent_gateway.config import Settings
 from services.agent_gateway.core.models import AskRequest
 from services.agent_gateway.core.prompts import build_prompt
-from services.agent_gateway.providers.codex import runtime_policy, worker_env
-from services.agent_gateway.providers.codex_worker import collect, discover, tool_flags
+from services.agent_gateway.providers.codex import worker_env
+from services.agent_gateway.providers.codex_worker import collect, discover
 from services.agent_gateway.providers.factory import create_provider
 from services.agent_gateway.security.redaction import redact
 from services.agent_gateway.sessions import memory
@@ -37,37 +37,7 @@ def test_provider_config(cfg):
     with pytest.raises(ValueError):
         create_provider(cfg)
     cfg.agent_provider = "codex"
-    path = Path("config.toml")
-    path.write_text("")
-    with pytest.raises(ValueError):
-        create_provider(cfg)
-    Path("auth.json").write_text("{}")
     assert create_provider(cfg)
-    assert runtime_policy(cfg)[1] == {}
-    path.write_text("""
-[mcp_servers.local]
-command="unused"
-[mcp_servers.disabled]
-url="https://unused.example/mcp"
-enabled=false
-[mcp_servers.logs]
-url="https://logs.example/mcp"
-enabled_tools=["query"]
-[mcp_servers.metrics]
-url="https://metrics.example/mcp"
-[mcp_servers.insecure]
-url="http://example.org"
-""")
-    flags, servers = runtime_policy(cfg)
-    assert servers == {"logs": {"enabled_tools": ["query"]}, "metrics": {}}
-    assert "mcp_servers.local.enabled=false" in flags
-    assert "mcp_servers.disabled.enabled=false" in flags
-    assert "mcp_servers.insecure.enabled=false" in flags
-    assert "features.shell_tool=false" in flags
-    assert 'sandbox_mode="read-only"' in flags
-    assert not any("enabled_tools" in flag for flag in flags)
-    path.write_text('[mcp_servers.another]\nurl="https://another.example/mcp"')
-    assert runtime_policy(cfg)[1] == {"another": {}}
 
 
 async def test_dynamic_tool_inventory():
@@ -104,28 +74,25 @@ async def test_dynamic_tool_inventory():
     )
     request = AsyncMock(side_effect=[first, last])
     client = SimpleNamespace(_client=SimpleNamespace(request=request))
-    allowed = await discover(
-        client,
-        "thread",
-        {
-            "logs": {"enabled_tools": ["query"]},
-            "metrics": {"disabled_tools": ["disabled"]},
-            "write": {},
-        },
-    )
-    assert allowed == {"logs": {"query"}, "metrics": {"read"}, "write": set()}
+    inventory = await discover(client, "thread")
+    assert inventory == {
+        "logs": {"hidden", "query", "erase", "unknown"},
+        "unused": {"other"},
+        "metrics": {"disabled", "read", "edit"},
+        "write": {"update"},
+    }
     assert request.await_args.args[1]["cursor"] == "more"
-    assert tool_flags(allowed) == [
-        'mcp_servers.logs.enabled_tools=["query"]',
-        'mcp_servers.metrics.enabled_tools=["read"]',
-        "mcp_servers.write.enabled=false",
-    ]
 
 
 def test_child_environment(cfg, monkeypatch):
     monkeypatch.setenv("AGENT_GATEWAY_API_KEY", "private")
-    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "private")
-    assert "private" not in worker_env(cfg.codex_home, "/tmp").values()
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "private")
+    monkeypatch.setenv("MCP_TEST_TOKEN", "operator")
+    env = worker_env(cfg.codex_home)
+    assert "private" not in env.values()
+    assert env["MCP_TEST_TOKEN"] == "operator"
+    assert env["CODEX_HOME"] == str(cfg.codex_home)
+    assert env["HOME"] == str(Path.home())
 
 
 @pytest.mark.parametrize(("message", "lang"), [("hello", "en"), ("سلام", "fa"), ("123", "fa")])
@@ -201,9 +168,7 @@ async def test_inventory_rejects_repeated_cursor():
 
     request = AsyncMock(return_value=SimpleNamespace(next_cursor="repeat", data=[]))
     with pytest.raises(RuntimeError, match="Repeated MCP inventory"):
-        await discover(
-            SimpleNamespace(_client=SimpleNamespace(request=request)), "thread", {"logs": {}}
-        )
+        await discover(SimpleNamespace(_client=SimpleNamespace(request=request)), "thread")
 
 
 @pytest.mark.parametrize(

@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Awaitable, Callable
 from uuid import UUID
 
 import httpx
@@ -26,6 +27,7 @@ class Gateway:
         image: str | None = None,
         return_image: bool = False,
         language: str | None = None,
+        confirm: Callable[[dict], Awaitable[bool]] | None = None,
     ) -> tuple[str, bytes | None]:
         cfg = self.settings
         payload: dict[str, str | bool] = {
@@ -42,15 +44,35 @@ class Gateway:
             payload["image_base64"] = image
         try:
             async with asyncio.timeout(cfg.telegram_timeout_seconds):
-                response = await self.http.post(
-                    str(cfg.agent_gateway_url).rstrip("/") + path,
-                    headers={
-                        "Authorization": "Bearer " + cfg.agent_gateway_api_key.get_secret_value()
-                    },
-                    json=payload,
-                    timeout=cfg.telegram_timeout_seconds,
-                    follow_redirects=False,
-                )
+                headers = {
+                    "Authorization": "Bearer " + cfg.agent_gateway_api_key.get_secret_value()
+                }
+                if confirm:
+                    headers["X-Telegram-Approvals"] = "1"
+                while True:
+                    response = await self.http.post(
+                        str(cfg.agent_gateway_url).rstrip("/") + path,
+                        headers=headers,
+                        json=payload,
+                        timeout=cfg.telegram_timeout_seconds,
+                        follow_redirects=False,
+                    )
+                    if response.status_code != 202:
+                        break
+                    challenge = response.json()
+                    if (
+                        not confirm
+                        or not isinstance(challenge, dict)
+                        or challenge.get("request_id") != str(request_id)
+                        or not isinstance(challenge.get("approval_id"), str)
+                    ):
+                        raise GatewayError(502)
+                    path = "/api/v1/approvals"
+                    payload = {
+                        "request_id": str(request_id),
+                        "approval_id": challenge["approval_id"],
+                        "approve": await confirm(challenge),
+                    }
             if response.status_code != 200:
                 raise GatewayError(response.status_code)
             data = response.json()

@@ -26,6 +26,9 @@ def test_git_exclusions(tmp_path):
         "server.log",
         "test.key",
         "credentials.json",
+        "kubeconfig.yaml",
+        "test.kubeconfig.yaml",
+        "kubeconfig.json",
     ]
     public = [
         "uv.lock",

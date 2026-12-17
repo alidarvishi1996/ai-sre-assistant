@@ -328,3 +328,89 @@ async def test_document(pipeline, fake, screenshot):
         )
     )
     assert fake.requests[0].image_url
+
+
+async def test_mcp_command(pipeline, fake):
+    bot, feed = pipeline
+    await feed(update("/mcps@other_bot", cid=-100, mid=1))
+    await feed(update("/mcps", uid=3, mid=2))
+    await feed(update("/mcps extra", mid=3))
+    assert not fake.requests
+    await feed(update("/mcps@test_bot", cid=-100, mid=4, reply=update("private").message))
+    assert len(fake.requests) == 1
+    prompt = json.loads(fake.requests[0].prompt)
+    assert prompt["question"] == "/mcps"
+    assert prompt["language"] == "fa"
+    bot.edit_message_text.assert_awaited_once()
+
+
+async def test_apply_is_an_alias(pipeline, fake):
+    _, feed = pipeline
+    await feed(update("/apply@other_bot create namespace demo", mid=52))
+    assert not fake.requests
+    await feed(update("/apply@test_bot create namespace demo", mid=53))
+    await feed(update("create namespace demo", mid=54))
+    assert len(fake.requests) == 2
+    for request in fake.requests:
+        assert json.loads(request.prompt)["question"] == "create namespace demo"
+
+
+@pytest.mark.parametrize("accept", [True, False])
+async def test_inline_approval_owner_and_replay(pipeline, fake, settings, accept):
+    import asyncio
+
+    from services.agent_gateway.core.approvals import current
+    from services.agent_gateway.core.models import AgentResult
+
+    bot, feed = pipeline
+    settings.telegram_max_concurrent_requests = 1
+    bot.answer_callback_query = AsyncMock()
+    ready = asyncio.Event()
+    results = []
+
+    async def execute(req):
+        flow = current.get()
+        assert flow
+        results.append(await flow.confirm("resources_delete", ["Namespace  ·  demo"]))
+        return AgentResult(answer="final")
+
+    async def edited(**kwargs):
+        if kwargs.get("reply_markup"):
+            ready.set()
+
+    bot.edit_message_text.side_effect = edited
+    fake.execute = execute
+    request = asyncio.create_task(feed(update("حذف کن")))
+    async with asyncio.timeout(3):
+        await ready.wait()
+        card = bot.edit_message_text.await_args_list[0].kwargs
+        assert "demo" in card["text"] and "حذف" in card["text"]
+        buttons = card["reply_markup"].inline_keyboard[0]
+        assert buttons[0].style == "danger"
+        data = buttons[0 if accept else 1].callback_data
+        assert len(data.encode()) <= 64 and "demo" not in data
+
+        def callback(uid, mid=90):
+            return Update.model_validate(
+                {
+                    "update_id": 100 + uid,
+                    "callback_query": {
+                        "id": "query",
+                        "chat_instance": "test",
+                        "data": data,
+                        "from": {"id": uid, "is_bot": False, "first_name": "test"},
+                        "message": update(uid=88, mid=mid, is_bot=True).message,
+                    },
+                }
+            )
+
+        await feed(callback(2))
+        await feed(callback(1, 91))
+        await feed(update("second", mid=12))
+        assert not request.done() and not results
+        await feed(callback(1))
+        await request
+        await feed(callback(1))
+        assert "Expired" in bot.answer_callback_query.await_args.kwargs["text"]
+        assert results == [accept]
+        assert bot.edit_message_text.await_args.kwargs["text"] == "final"

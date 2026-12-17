@@ -1,6 +1,6 @@
 # Gateway architecture
 
-The gateway exposes authenticated `POST /api/v1/ask` and `POST /api/v1/ask/image` routes.
+The gateway exposes authenticated ask, image and decision routes.
 It runs as one Python process with a bounded number of short-lived child processes.
 The only implemented agent adapter is Codex. The fake provider lives under tests.
 
@@ -21,11 +21,17 @@ sequenceDiagram
     S->>S: Check rate, capacity and conversation lock
     S->>M: Load recent turns
     S->>P: Instructions, JSON question and optional image
-    P->>W: Private pipe with runtime policy
+    P->>W: Private pipe with request data
     W->>G: Discover tool inventory through Codex
-    W->>W: Restrict tool list and start ephemeral thread
+    W->>W: Attach inventory to the current request
     opt Agent chooses an available tool
-        W->>G: Native MCP call via Codex
+        opt Supported Telegram Kubernetes change
+            W->>A: Pending tool call via private pipe
+            A-->>C: HTTP 202 with one-time approval ID and targets
+            C->>A: POST /api/v1/approvals
+            A->>W: Accept or decline the pending call
+        end
+        W->>G: Native MCP call if permitted
         G-->>W: Tool evidence
     end
     W-->>P: Final answer and completed item metadata
@@ -37,14 +43,13 @@ sequenceDiagram
 
 ## Native tool discovery
 
-The worker opens a discovery thread without user content when eligible servers
-exist. It pages through Codex's `mcpServerStatus/list` via the pinned SDK's
-internal typed RPC client. The execution runtime starts separately with a
-per-request tool list derived from the returned annotations and intersected
-with each server’s enabled and disabled tools. Servers with no
-eligible tools are disabled for the turn. No discovery model turn is sent.
-This extra startup adds latency and counts toward the provider deadline.
-Recheck the SDK RPC interface and live discovery before upgrading the SDK.
+One ephemeral thread handles both discovery and execution. The worker uses
+the pinned SDK's typed `thread/start` RPC because the higher-level helper
+supplies an approval mode even when the caller omits it. The adapter leaves
+both approval fields unset. It pages through `mcpServerStatus/list` on that
+thread and includes the resulting names in the input JSON. There is no
+second launch or tool allowlist. If discovery fails, ordinary turns can
+continue with an empty inventory and a classified discovery error. Check both RPCs when upgrading the SDK.
 
 ## Boundaries
 
@@ -57,9 +62,9 @@ Recheck the SDK RPC interface and live discovery before upgrading the SDK.
 | prompts/ | Reviewed instructions deployed with the application |
 | providers/base.py | Async AgentProvider protocol |
 | providers/factory.py | Explicit provider registration |
-| providers/codex.py | Native config inspection, child environment and process lifetime |
-| providers/codex_worker.py | SDK inventory, read-only tool selection policy and event translation |
-| providers/isolation.py | Native executable filesystem policy |
+| providers/codex.py | Child environment and process lifetime |
+| providers/codex_worker.py | SDK inventory, thread execution and event translation |
+| providers/inventory.py | Localized SDK inventory display |
 | sessions/ | Storage contract and bounded memory implementation |
 | security/ | Sliding window and best-effort redaction |
 
@@ -80,7 +85,7 @@ A restart discards all state. One process is required for these local limits.
 
 1. Implement `async execute(self, request: AgentRequest) -> AgentResult` in a new
    provider module. Translate SDK events there. Keep provider-specific imports
-   behind the adapter boundary. Fail closed if read-only execution is unavailable.
+   behind the adapter boundary.
 2. Register the name in `providers/factory.py` and add typed configuration.
    Unknown names currently stop startup. Add a separate dependency group for
    optional SDKs and update the lockfile.
@@ -116,3 +121,35 @@ import any agent SDK or provider. The gateway still sees one service key.
 Message IDs, topic IDs and numeric sender IDs enter the conversation key
 inside the bot. Reply text is untrusted data passed through the general
 question route. The user-facing language follows the gateway heuristic.
+
+## MCP inventory
+
+A text-only `/mcps` message uses the authenticated ask pipeline, limits and
+history. The Codex worker returns a deterministic report after discovery and
+before starting any model turn. No MCP business tool is called. Discovery
+may contact servers. The report includes all servers returned by the SDK,
+including plugin servers when available. It distinguishes empty tool lists
+from discovery errors without printing raw errors or connection settings.
+Telegram treats `/apply` and `/ask` alike. Neither the message prefix nor
+the inventory changes the execution policy.
+
+## Interactive continuation
+
+The bot opts in on either ask route with `X-Telegram-Approvals: 1`.
+Codex receives transient per-tool prompt settings for the configured
+`kubernetes` server. The pinned SDK reader thread handles native
+`mcpServer/elicitation/request` events of kind `mcp_tool_call`. It waits
+on the private worker pipe while the ASGI service retains the original
+task, conversation lock, deadline and concurrency slot. The original
+arguments remain in Codex. The gateway never recreates a call from chat text.
+
+HTTP 202 contains `request_id`, `approval_id`, `tool`, `targets` and
+`seconds`. Send an authenticated JSON POST to `/api/v1/approvals` with
+the two IDs and a boolean `approve`. HTTP 200 returns the normal result.
+Another 202 is a distinct operation. Expired, mismatched and replayed
+decisions return 409. The bot uses a separate opaque token tied to the
+sender, chat and message. A polling slot is reserved for callbacks.
+
+The target summary parses at most five manifest documents per call.
+Unrecognizable targets are declined. Keep the SDK integration test current
+when upgrading the private approval handler or changing MCP schemas.

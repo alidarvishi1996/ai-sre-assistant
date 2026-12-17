@@ -1,12 +1,16 @@
+import asyncio
 import logging
 from typing import Any
+from uuid import UUID
 
 from fastapi import FastAPI, Request, Security
 from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPBearer
 
 from .api.http import RequestGuard, error, logger
 from .config import Settings
+from .core.approvals import Challenge, Decision, Flow, current
 from .core.models import AskRequest, AskResponse, ImageRequest
 from .core.service import Failure, Service
 from .providers.base import AgentProvider
@@ -52,6 +56,7 @@ def create_app(settings: Settings | None = None, provider: AgentProvider | None 
         code: {"description": name}
         for code, name in [
             (401, "Invalid key"),
+            (409, "Approval expired or already used"),
             (413, "Input too large"),
             (422, "Invalid request"),
             (429, "Rate limited"),
@@ -62,16 +67,48 @@ def create_app(settings: Settings | None = None, provider: AgentProvider | None 
         ]
     }
 
-    @app.post("/api/v1/ask", dependencies=security, responses=errors)
-    async def ask(body: AskRequest, request: Request) -> AskResponse:
-        """Run one read-only turn. Reuse a conversation ID only within one trusted audience."""
+    pending: dict[UUID, Flow] = {}
+
+    async def resume(flow: Flow, request: Request) -> AskResponse | JSONResponse:
+        response = await flow.wait(pending)
+        if isinstance(response, Challenge):
+            return JSONResponse(response.model_dump(mode="json"), status_code=202)
+        request.state.metrics = response.metadata.model_dump()
+        return response
+
+    responses = {**errors, 202: {"model": Challenge, "description": "Waiting for confirmation"}}
+
+    @app.post(
+        "/api/v1/approvals", dependencies=security, responses=responses, response_model=AskResponse
+    )
+    async def decide(body: Decision, request: Request) -> AskResponse | JSONResponse:
         request.state.request_id = body.request_id
+        flow = pending.get(body.approval_id)
+        if not flow or not flow.decide(body):
+            raise Failure(409, "APPROVAL_EXPIRED")
+        pending.pop(body.approval_id)
+        return await resume(flow, request)
+
+    @app.post("/api/v1/ask", dependencies=security, responses=responses, response_model=AskResponse)
+    async def ask(body: AskRequest, request: Request) -> AskResponse | JSONResponse:
+        """Run one turn. Configured MCP tools may change resources. Reuse a conversation ID only within one trusted audience."""
+        request.state.request_id = body.request_id
+        if request.headers.get("X-Telegram-Approvals") == "1":
+            flow = Flow(body.request_id, cfg.agent_timeout_seconds)
+            token = current.set(flow)
+            try:
+                flow.task = asyncio.create_task(service.ask(body, "local"))
+            finally:
+                current.reset(token)
+            return await resume(flow, request)
         response = await service.ask(body, "local")
         request.state.metrics = response.metadata.model_dump()
         return response
 
-    @app.post("/api/v1/ask/image", dependencies=security, responses=errors)
-    async def ask_image(body: ImageRequest, request: Request) -> AskResponse:
+    @app.post(
+        "/api/v1/ask/image", dependencies=security, responses=responses, response_model=AskResponse
+    )
+    async def ask_image(body: ImageRequest, request: Request) -> AskResponse | JSONResponse:
         """Analyze a single base64-encoded PNG or JPEG with a question."""
         return await ask(body, request)
 

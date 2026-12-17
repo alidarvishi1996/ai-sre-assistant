@@ -12,6 +12,7 @@ from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRet
 from aiogram.types import (
     BotFullInfo,
     BufferedInputFile,
+    CallbackQuery,
     LinkPreviewOptions,
     Message,
     MessageEntity,
@@ -22,6 +23,7 @@ from aiogram.types import (
 from services.shared.limits import RateLimit
 from services.shared.redaction import redact
 
+from .approvals import Buttons
 from .config import BotSettings
 from .formatting import format_answer
 from .gateway import Gateway, GatewayError
@@ -30,9 +32,13 @@ from .photos import attachment, download
 
 logger = logging.getLogger("sre.telegram")
 PREVIEW = LinkPreviewOptions(is_disabled=True)
-HELP = "Send a screenshot or use /ask. Use /photo for an image result.\nاسکرین‌شات رو با سوالت بفرست. برای دریافت عکس از /photo استفاده کن."
+HELP = "/ask — Ask the assistant | پرسش از دستیار\n/mcps — MCP inventory | فهرست ابزارها\nSend a screenshot or use /ask. Use /photo for an image result.\nاسکرین‌شات رو با سوالت بفرست. برای دریافت عکس از /photo استفاده کن."
 ERRORS = {
     401: ("Gateway authentication failed.", "احراز هویت سرویس ناموفق بود."),
+    409: (
+        "Confirmation expired. Check current state.",
+        "مهلت تأیید تمام شد. وضعیت فعلی رو بررسی کن.",
+    ),
     413: ("Message too long.", "پیام بیش از حد طولانی است."),
     429: ("Please wait before retrying.", "کمی صبر کن و دوباره امتحان کن."),
     503: ("Busy. Please try again later.", "سرویس مشغول است. کمی بعد دوباره امتحان کن."),
@@ -46,6 +52,8 @@ ERRORS = {
 
 class Assistant:
     def __init__(self, cfg: BotSettings, me: BotFullInfo, gateway: Gateway):
+        self.buttons = Buttons()
+        self.inflight = 0
         self.cfg = cfg
         self.me = me
         self.gateway = gateway
@@ -87,6 +95,9 @@ class Assistant:
         action = command[0].lower() if command else ""
         want_image = action == "/photo"
         media = attachment(message) or attachment(reply)
+        if action == "/mcps":
+            media = None
+            reply = None
         if media and not text and action not in {"/help", "/start"}:
             text = (
                 "این تصویر را تحلیل کن و شواهد و قدم‌های بعدی را توضیح بده."
@@ -94,6 +105,8 @@ class Assistant:
                 else "Analyze the image and explain the evidence and next steps."
             )
         language = int(bool(re.search(r"[\u0600-\u06ff]", text)))
+        if action == "/mcps":
+            language = int(user.language_code in {None, "fa"})
         root = 0 if chat.type == "private" else message.message_id
         if reply:
             root = reply.message_id
@@ -130,6 +143,7 @@ class Assistant:
             remember(sent.message_id)
             return sent
 
+        acquired = False
         try:
             if not text:
                 await send(HELP)
@@ -138,6 +152,13 @@ class Assistant:
                 status = "input_too_large"
                 await send(ERRORS[413][language])
                 return
+            # Keep one polling slot free for callback queries even at capacity.
+            if self.inflight >= self.cfg.telegram_max_concurrent_requests:
+                status = "busy"
+                await send(ERRORS[503][language])
+                return
+            self.inflight += 1
+            acquired = True
             waiting = await send(("Checking…", "در حال بررسی…")[language])
             output = None
             try:
@@ -148,6 +169,9 @@ class Assistant:
                     request_id,
                     encoded,
                     want_image,
+                    confirm=lambda data: self.buttons.confirm(
+                        bot, chat.id, waiting.message_id, user.id, language, data
+                    ),
                     language="fa" if language else "en" if re.search("[a-zA-Z]", text) else None,
                 )
                 if want_image and not output:
@@ -209,6 +233,8 @@ class Assistant:
         except (TelegramAPIError, TimeoutError) as exc:
             status = type(exc).__name__
         finally:
+            if acquired:
+                self.inflight -= 1
             logger.info(
                 json.dumps(
                     {
@@ -223,5 +249,10 @@ class Assistant:
 
 def router(assistant: Assistant) -> Router:
     routes = Router()
+
+    async def approval_callback(query: CallbackQuery) -> bool:
+        return bool(re.fullmatch(r"mcp:[yn]:[a-zA-Z0-9_-]+", query.data or ""))
+
+    routes.callback_query.register(assistant.buttons.callback, approval_callback)
     routes.message.register(assistant.handle)
     return routes

@@ -8,7 +8,7 @@ You can ask questions in English or Persian.
 **Development preview for a trusted operator.** Keep the gateway on loopback.
 The model runs remotely. Questions, screenshots, tool results and recent
 conversation context can reach OpenAI. Telegram receives messages sent through
-the bot. Use a test identity with read-only permissions and review the
+the bot. All authorized callers share the configured MCP access. Review the
 [security model](docs/security.md) before connecting infrastructure.
 
 | I want to… | Start here |
@@ -41,25 +41,23 @@ flowchart LR
     Core --> Port["AgentProvider protocol"]
     Port --> Adapter["Codex adapter"]
     Adapter --> Worker["Python SDK worker"]
-    Worker --> Runtime["Restricted Codex runtime"]
+    Worker --> Runtime["Codex runtime"]
     Runtime --> Model["OpenAI"]
-    Runtime --> MCP["Configured read-only MCP tools"]
+    Runtime --> MCP["MCP tools configured in Codex"]
 ```
 
-The adapter asks Codex for its tool inventory before the model turn.
-Only eligible read-only tools are exposed. The agent decides which tools to
-call and in what order. See [architecture](docs/architecture.md),
+Codex selects tools using its native configuration. The gateway reports the
+SDK inventory. Telegram requests confirmation for supported Kubernetes
+changes. Ordinary API calls use the native Codex approval settings. See [architecture](docs/architecture.md),
 [security](docs/security.md) and [testing](docs/testing.md).
 
 ## Gateway prerequisites
 
-- Linux x86-64 with Landlock and `/usr/bin/setpriv` supporting
-  `--landlock-access` and `--landlock-rule`. Check with `setpriv --help`.
-  The development target is Ubuntu 26.04.
+- Linux x86-64 with the executables required by your configured MCP servers.
 - [uv](https://docs.astral.sh/uv/getting-started/installation/) and Python 3.13.
   The project pins the Python minor version. uv can install it during sync.
 - A working [Codex login](https://developers.openai.com/codex/auth/)
-  using file-backed Codex authentication. For servers using OAuth, use
+  in the selected Codex home. For servers using OAuth, use
   the desktop session with the corresponding keyring.
 - Network access to the model provider and selected servers for live use.
 
@@ -91,27 +89,28 @@ keep the same environment for subsequent commands.
 export CODEX_HOME="$HOME/.codex-sre"
 mkdir -p -m 700 "$CODEX_HOME"
 "$CODEX_BIN" login
-# Ensure there is a regular config file even without MCP connections.
-test -e "$CODEX_HOME/config.toml" || touch "$CODEX_HOME/config.toml"
 ```
 
 ## Using existing MCP connections
 
 Codex reads its own `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`).
-Use a regular file, which may contain no MCP entries. Without eligible tools,
-the agent can still answer general questions. For a new connection, configure
-and authenticate it in Codex, verify it with `"$CODEX_BIN" mcp list`, then send
-a new request. No gateway restart is required for server changes in that file.
+Configure local commands, remote endpoints, authentication, enabled tools
+and approvals in Codex and your MCP servers. The gateway uses the same home
+and PATH as the service account unless you select another `CODEX_HOME`.
+Check `"$CODEX_BIN" mcp list` in that environment, then send `/mcps` to see
+the current SDK inventory. Restart the gateway after changing its environment.
 
-The current sandbox supports enabled HTTPS servers with native authentication.
-Local command servers, environment-based token forwarding and tools without
-explicit read-only annotations are excluded. Review [the full policy](docs/security.md#adding-an-mcp-server)
-before connecting an account. Use server-side read-only permissions as well.
+**Access change for existing deployments.** The gateway no longer filters
+tools or transports or pins a Kubernetes launcher. Any authorized request can cause a write if your configuration
+allows it. This includes screenshots, group messages and follow-up questions.
+Telegram confirmation covers only the specific tools listed below. Review
+[access and approval settings](docs/security.md#adding-an-mcp-server)
+before restarting. Use a dedicated Codex home for a smaller set of connections.
 
 **Migrating from the original preview:** remove the obsolete `[codex_servers.*]`
 tables from the gateway's local `config.toml` and any `CODEX_SERVERS` setting
 from its environment or `.env`. Leave your Codex MCP definitions in place.
-Review all enabled connections before upgrading. Each eligible server in that
+Review all enabled connections before upgrading. Each enabled server in that
 Codex home is now in scope.
 
 ## Run locally
@@ -141,8 +140,7 @@ uv run --locked uvicorn services.agent_gateway.main:create_app \
 ```
 
 Leave this running. Stop with Ctrl+C. A single worker owns the in-memory
-session store and rate limits. The service requires a regular Codex
-`config.toml` and `auth.json`. Readiness checks local initialization only.
+session store, pending approvals and rate limits. Readiness checks local initialization only.
 
 ### 3. Verify in terminal two
 
@@ -189,8 +187,32 @@ Telegram may omit the source. Direct bot messages never trigger analysis.
 Send one PNG or JPEG as a photo or file in a private chat, with an optional
 caption. To ask about a previous screenshot, reply to the original image.
 In a group use `/ask@your_bot What failed here?` in the caption or reply.
+
 Use `/photo` with a question to request image output from a capable tool.
 Only share sanitized screenshots. [Image limits and privacy](docs/telegram.md#screenshots-and-image-replies).
+
+### MCP requests
+
+Send `/mcps` to list the servers and tools reported by the active Codex
+thread. This performs discovery without a model turn. The same command
+works as the text `message` in an authenticated `POST /api/v1/ask` request.
+Discovery alone cannot verify authorization for a specific operation.
+
+Ask in plain language. For example, "Which namespaces are in this cluster?"
+uses the [Kubernetes MCP](docs/security.md#local-kubernetes-mcp) when available.
+"Create namespace demo" can change the cluster when the tool is enabled and
+approved. Telegram accepts `/apply` as an alias for `/ask`. Neither command
+changes permissions. See [Kubernetes configuration](docs/security.md#kubernetes-create-and-update).
+
+### Telegram confirmation
+
+Restart the updated gateway **before** restarting the bot. For the Codex
+server named `kubernetes`, the bot asks the sender to confirm or cancel
+`resources_create_or_update`, `resources_delete`, `pods_run` and `pods_delete`
+when enabled. No personal config edits are needed. The card shows the operation
+and resource names. A delete button is red. Only the original sender can
+respond, once, within 60 seconds or the remaining request deadline.
+[See examples and limitations](docs/telegram.md#kubernetes-confirmation).
 
 ## HTTP contract
 
@@ -199,7 +221,8 @@ Only share sanitized screenshots. [Image limits and privacy](docs/telegram.md#sc
 | GET /health/live | Public | Process can answer requests |
 | GET /health/ready | Public | Application initialized, no billable upstream check |
 | POST /api/v1/ask/image | Bearer key | Same fields plus required `image_base64` containing raw PNG or JPEG base64 |
-| POST /api/v1/ask | Bearer key | Run one synchronous HTTP exchange with an async provider |
+| POST /api/v1/ask | Bearer key | Run a turn with optional interactive approvals |
+| POST /api/v1/approvals | Bearer key | Resume a pending tool call with a single decision |
 | GET /docs, /redoc, /openapi.json | Development | [Swagger UI](http://127.0.0.1:8000/docs), ReDoc and schema |
 
 The two POST routes require a nonempty `message` and a `conversation_id`.
@@ -278,12 +301,13 @@ and [connecting MCP servers](docs/security.md#adding-an-mcp-server).
 
 | Symptom | Action |
 | --- | --- |
-| Startup validation failure | Check key length, Codex home files, lowercase TOML keys and provider name |
+| Startup validation failure | Check key length, lowercase TOML keys and provider name |
 | 401 UNAUTHORIZED | Check both processes for stale environment overrides, then restart with the same key |
 | 413 or 422 | Shorten the request, check JSON fields, UUID and conversation ID |
 | 429 RATE_LIMITED | Wait for the shared window to advance |
+| `/mcps` reports a rate-limited server | Upstream discovery failed. Pause requests before retrying. Changing the gateway rate limit will not resolve an upstream HTTP 429. |
 | 503 BUSY | Finish the current turn or retry later with backoff |
-| 502 AGENT_FAILURE | Check Landlock support, bundled CLI, login status, MCP authentication and read-only configuration |
+| 502 AGENT_FAILURE | Check the bundled CLI, login, PATH, MCP authentication and Codex configuration |
 | 504 AGENT_TIMEOUT | Verify network access and provider availability before increasing the deadline |
 | 200 with missing evidence | Inspect tool counts and scope, check account permissions and run the live evidence test |
 | Context lost | Check the ID, expiry, history limits, restarts and worker count |

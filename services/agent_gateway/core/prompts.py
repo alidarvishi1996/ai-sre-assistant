@@ -14,11 +14,15 @@ def build_prompt(
     req: AskRequest, history: list[tuple[str, str]], default: str, image_url: str | None = None
 ) -> AgentRequest:
     language = req.language or (
-        "fa"
-        if re.search(r"[\u0600-\u06ff]", req.message)
-        else "en"
-        if re.search("[a-zA-Z]", req.message)
-        else default
+        default
+        if req.message == "/mcps"
+        else (
+            "fa"
+            if re.search(r"[\u0600-\u06ff]", req.message)
+            else "en"
+            if re.search("[a-zA-Z]", req.message)
+            else default
+        )
     )
     return AgentRequest(
         INSTRUCTIONS,

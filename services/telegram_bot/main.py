@@ -62,8 +62,8 @@ async def run(ids: bool, check: bool) -> None:
             print("Polling for authorized messages.", flush=True)
         await dp.start_polling(
             bot,
-            allowed_updates=["message"],
-            tasks_concurrency_limit=cfg.telegram_max_concurrent_requests,
+            allowed_updates=["message"] if ids else ["message", "callback_query"],
+            tasks_concurrency_limit=cfg.telegram_max_concurrent_requests + 1,
             tasks_shutdown_timeout=10,
             close_bot_session=False,
         )

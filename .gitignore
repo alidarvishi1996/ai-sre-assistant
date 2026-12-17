@@ -77,6 +77,10 @@ downloads/
 *.tfstate*
 *.tfvars
 kubeconfig
+kubeconfig.yaml
+kubeconfig.yml
+kubeconfig.json
+*.kubeconfig.yaml
 id_rsa*
 id_ed25519*
 /response*.json
